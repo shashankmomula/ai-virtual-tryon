@@ -1,0 +1,158 @@
+# main deploys the VTON service (vton.aeza.in): the app image (api + worker) is built here and
+# rolled out. The validator image comes from the user-validation repo and is left as it runs.
+name: Deploy
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**/*.md', 'docs/**', 'infra/**']
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Redeploy this existing image (full 40-character commit SHA)
+        required: false
+      restart_only:
+        description: Restart the running tasks so they re-read the secret
+        type: boolean
+        default: false
+concurrency:
+  group: deploy-vton
+  cancel-in-progress: false
+permissions:
+  id-token: write
+  contents: read
+env:
+  AWS_REGION: ap-south-1
+  CLUSTER: aeza
+  SERVICE: aeza-vton
+  REPO: aeza-vton
+  HOST: https://vton.aeza.in
+jobs:
+  deploy:
+    # Waits for the role: set AWS_DEPLOY_ROLE_ARN (the AezaVton stack's DeployRoleArn output) once it exists.
+    if: vars.AWS_DEPLOY_ROLE_ARN != ''
+    # x86: the task runs on X86_64 Fargate, as the manual images were built (infra/README.md).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Restart only
+        if: inputs.restart_only
+        run: |
+          aws ecs update-service --cluster "$CLUSTER" --service "$SERVICE" --force-new-deployment >/dev/null
+          aws ecs wait services-stable --cluster "$CLUSTER" --services "$SERVICE"
+
+      - name: Pick the image tag
+        if: ${{ !inputs.restart_only }}
+        env: { INPUT_SHA: "${{ inputs.sha }}" }
+        run: |
+          TAG="${INPUT_SHA:-$GITHUB_SHA}"
+          [[ "$TAG" =~ ^[0-9a-f]{40}$ ]] || { echo "sha must be a full 40-character commit SHA"; exit 1; }
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+      - name: Check the image exists
+        id: image
+        if: ${{ !inputs.restart_only }}
+        env: { INPUT_SHA: "${{ inputs.sha }}" }
+        run: |
+          # Tags are immutable: a re-run of an already-built commit reuses its image.
+          if aws ecr describe-images --repository-name "$REPO" --image-ids imageTag="$TAG" >/dev/null 2>&1; then
+            echo "missing=false" >> "$GITHUB_OUTPUT"
+          elif [ -n "$INPUT_SHA" ]; then
+            echo "No image $TAG in ECR (only the last 30 builds are kept)"; exit 1
+          else
+            echo "missing=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-node@v4
+        if: ${{ !inputs.restart_only && inputs.sha == '' }}
+        # 22: node --test expands the test glob itself only from Node 21, and pg-boss needs >=22.12.
+        with: { node-version: 22, cache: npm }
+      - name: Unit tests
+        if: ${{ !inputs.restart_only && inputs.sha == '' }}
+        run: npm ci && npm run test:unit
+      - id: ecr
+        if: ${{ !inputs.restart_only }}
+        uses: aws-actions/amazon-ecr-login@v2
+      - uses: docker/setup-buildx-action@v3
+        if: steps.image.outputs.missing == 'true'
+      - name: Build and push
+        if: steps.image.outputs.missing == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          # One manifest per build, so the 30-image lifecycle keeps 30 builds.
+          provenance: false
+          sbom: false
+          tags: ${{ steps.ecr.outputs.registry }}/${{ env.REPO }}:${{ env.TAG }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Remember the running task definition
+        id: previous
+        if: ${{ !inputs.restart_only }}
+        run: |
+          echo "arn=$(aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" \
+            --query 'services[0].taskDefinition' --output text)" >> "$GITHUB_OUTPUT"
+      # From the revision the service runs, not the family's latest.
+      - name: Current task definition
+        if: ${{ !inputs.restart_only }}
+        run: |
+          aws ecs describe-task-definition --task-definition "${{ steps.previous.outputs.arn }}" --query taskDefinition > task.json
+      # The api and the worker run the same image; both move together.
+      - id: render-api
+        if: ${{ !inputs.restart_only }}
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task.json
+          container-name: api
+          image: ${{ steps.ecr.outputs.registry }}/${{ env.REPO }}:${{ env.TAG }}
+      - id: render
+        if: ${{ !inputs.restart_only }}
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: ${{ steps.render-api.outputs.task-definition }}
+          container-name: worker
+          image: ${{ steps.ecr.outputs.registry }}/${{ env.REPO }}:${{ env.TAG }}
+      - name: Deploy
+        if: ${{ !inputs.restart_only }}
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render.outputs.task-definition }}
+          cluster: ${{ env.CLUSTER }}
+          service: ${{ env.SERVICE }}
+          wait-for-service-stability: false
+      - name: Wait for the service to settle
+        if: ${{ !inputs.restart_only }}
+        run: aws ecs wait services-stable --cluster "$CLUSTER" --services "$SERVICE"
+
+      - name: Smoke test
+        id: smoke
+        run: |
+          for i in 1 2 3 4 5 6; do
+            CODE=$(curl -s -o /dev/null -w '%{http_code}' "$HOST/health" || true)
+            echo "try $i: /health=$CODE"
+            [ "$CODE" = 200 ] && exit 0
+            sleep 10
+          done
+          exit 1
+
+      # The circuit breaker only catches tasks that fail their own health check. A build that
+      # starts but fails the smoke test is rolled back here, then the run still fails.
+      - name: Roll back
+        if: failure() && steps.smoke.outcome == 'failure' && steps.previous.outputs.arn != ''
+        run: |
+          aws ecs update-service --cluster "$CLUSTER" --service "$SERVICE" \
+            --task-definition "${{ steps.previous.outputs.arn }}" >/dev/null
+          aws ecs wait services-stable --cluster "$CLUSTER" --services "$SERVICE"
+          echo "Rolled back to ${{ steps.previous.outputs.arn }}"
+
+      - name: Summary
+        if: ${{ success() && !inputs.restart_only }}
+        run: |
+          echo "Deployed aeza-vton:$TAG. For any later cdk deploy of AezaVton pass -c imageTag=$TAG so CDK does not roll the image back." >> "$GITHUB_STEP_SUMMARY"

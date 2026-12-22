@@ -1,0 +1,34 @@
+# TLS termination for the VTON microservice + the pose validation service.
+#
+# Caddy obtains and renews a Let's Encrypt certificate for this domain on its
+# own — no cron, no certbot, no manual renewal. It also redirects http:// to
+# https:// automatically.
+#
+# Both apps stay plain HTTP inside the Docker network; `api` and `validator`
+# are compose service names resolved by Docker's internal DNS. Neither service
+# publishes host ports, so Caddy is the only way in.
+#
+# ROUTING — first matching `handle` block wins, so order matters:
+#   /validate         -> validator:8000/validate   (JWT-protected)
+#   /validate/health  -> validator:8000/health     (unauthenticated probe)
+#   everything else   -> api:8080                  (unchanged, incl. its /health)
+#
+# The validator's own /health is deliberately re-pathed rather than exposed at
+# /health, which already belongs to the VTON api.
+
+vton.aeza.in {
+	# Listed before /validate so that widening the matcher below to /validate*
+	# later cannot swallow this route.
+	handle /validate/health {
+		rewrite * /health
+		reverse_proxy validator:8000
+	}
+
+	handle /validate {
+		reverse_proxy validator:8000
+	}
+
+	handle {
+		reverse_proxy api:8080
+	}
+}

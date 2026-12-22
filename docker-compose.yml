@@ -1,0 +1,89 @@
+# Local dev runs against a Neon branch, not a local Postgres container.
+#
+# pg-boss stores its queue in the same database as the job rows, so running a
+# local Postgres would mean the queue and the schema behave differently here
+# than in production (different PG version, no Neon pooler semantics, separate
+# migration state to keep in sync). A Neon dev branch is free, isolated, and
+# byte-identical to prod — so DATABASE_URL points there and there is nothing to
+# run locally but the app itself.
+#
+# Create one with:  neon branches create --name dev
+# Use the DIRECT connection string, not the pooled one — see .env.example.
+
+services:
+  # TLS terminator. Owns 80 and 443 on the host and is the only way in from the
+  # outside; see Caddyfile. Certificates live in the caddy_data volume, so a
+  # restart reuses the existing cert instead of asking Let's Encrypt for a new
+  # one (which would burn through their rate limits).
+  caddy:
+    image: caddy:2-alpine
+    ports:
+      - '80:80'
+      - '443:443'
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - api
+      - validator
+    restart: unless-stopped
+
+  api:
+    build: .
+    command: ['node', 'src/server.js']
+    env_file: .env
+    environment:
+      # API only — the worker runs as its own service below.
+      RUN_WORKER: 'false'
+    # No host ports: the app listens on plain HTTP 8080 inside the Docker
+    # network and is reached only as `api:8080` from Caddy, which terminates
+    # TLS. PORT in .env is that container port — leave it at 8080.
+    expose:
+      - '8080'
+    # Come back after a crash or an instance reboot, but stay down if someone
+    # deliberately stopped the container.
+    restart: unless-stopped
+
+  worker:
+    build: .
+    command: ['node', 'worker/index.js']
+    env_file: .env
+    restart: unless-stopped
+
+  # Pose validation service (yolo26n-pose). Same instance, same domain, same
+  # certificate — Caddy routes /validate here and everything else to `api`.
+  #
+  # BUILD CONTEXT: the sibling /yolo-test repo, so it must be cloned next to
+  # this one on the host:
+  #     /home/ubuntu/vton-microservice
+  #     /home/ubuntu/yolo-test          <-- required by the path below
+  # If that layout is not wanted, replace `build:` with a prebuilt `image:` from
+  # ECR instead; nothing else in this file changes.
+  validator:
+    build:
+      context: ../yolo-test
+      dockerfile: Dockerfile.api
+    environment:
+      # Separate secret and audience from VTON on purpose: a token minted for
+      # the VTON api must not authenticate here. Set YOLO_SERVICE_SECRET in .env.
+      YOLO_SERVICE_SECRET: ${YOLO_SERVICE_SECRET:?YOLO_SERVICE_SECRET must be set}
+      YOLO_JWT_ISSUER: ${YOLO_JWT_ISSUER:-aeza-main-app}
+      YOLO_JWT_AUDIENCE: ${YOLO_JWT_AUDIENCE:-yolo-validation}
+      # L8 loose-clothing check (yolo-test/app/fit_check.py) calls Gemini on
+      # Vertex with the same service account as the try-on. Passed by name
+      # rather than env_file so the validator never sees DATABASE_URL or the
+      # VTON secret. Without credentials L8 is skipped, never blocking uploads.
+      GOOGLE_CREDENTIALS_JSON: ${GOOGLE_CREDENTIALS_JSON:-}
+      GCP_PROJECT_ID: ${GCP_PROJECT_ID:-}
+      # warn: accept + `warnings[]` in the response; reject: fail at L8; off.
+      FIT_CHECK_MODE: ${FIT_CHECK_MODE:-warn}
+    # No host ports, same as `api`: reachable only as validator:8000 inside the
+    # Docker network, with Caddy as the only way in.
+    expose:
+      - '8000'
+    restart: unless-stopped
+
+volumes:
+  caddy_data:
+  caddy_config:

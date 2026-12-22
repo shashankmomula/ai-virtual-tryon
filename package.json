@@ -1,0 +1,43 @@
+{
+  "name": "vton-microservice",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Virtual try-on generation microservice (OpenRouter: Seedream / GPT Image router)",
+  "main": "src/server.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "start:worker": "node worker/index.js",
+    "dev": "node --watch src/server.js",
+    "dev:worker": "node --watch worker/index.js",
+    "migrate": "node src/db/migrations/run.js",
+    "generate-test-token": "node scripts/generate-test-token.js",
+    "eval:tryon": "node scripts/eval-tryon.js",
+    "test": "node --test \"test/**/*.test.js\"",
+    "test:unit": "node --test \"test/unit/**/*.test.js\"",
+    "test:integration": "node --test \"test/integration/**/*.test.js\""
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.600.0",
+    "@google-cloud/storage": "^8.0.1",
+    "axios": "^1.7.2",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "heic-decode": "^2.1.0",
+    "jsonwebtoken": "^9.0.2",
+    "multer": "^1.4.5-lts.2",
+    "pg": "^8.12.0",
+    "pg-boss": "^12.30.0",
+    "pino": "^9.2.0",
+    "sharp": "^0.33.4"
+  },
+  "devDependencies": {
+    "pino-pretty": "^11.2.1",
+    "supertest": "^7.0.0"
+  },
+  "allowScripts": {
+    "sharp@0.33.5": true
+  }
+}
